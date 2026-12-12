@@ -7,7 +7,7 @@
   --cs-color-text: #e6e9ef;
   --cs-color-text-muted: #939bab;
   --cs-color-accent: #4c8dff;
-  --cs-color-accent-strong: #2f6fe0;
+  --cs-color-accent-strong: #225bc4;
   --cs-color-success: #3fb950;
   --cs-color-warning: #d29922;
   --cs-color-error: #f85149;
@@ -92,6 +92,7 @@ dd {
 
 /* 卡片 */
 .cs-card {
+  min-width: 0;
   background: var(--cs-color-surface, #171a21);
   border: 1px solid var(--cs-color-border, #2b3140);
   border-radius: var(--cs-radius-md, 10px);
@@ -138,17 +139,9 @@ dd {
   gap: var(--cs-space-4, 16px);
 }
 
-.cs-form__check {
-  display: flex;
-  align-items: center;
-  gap: var(--cs-space-2, 8px);
-  color: var(--cs-color-text-muted, #939bab);
-}
-
-.cs-form__check input {
-  width: 16px;
-  height: 16px;
-  accent-color: var(--cs-color-accent, #4c8dff);
+.cs-field__control:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .cs-form__actions {
@@ -216,13 +209,13 @@ dd {
 }
 
 .cs-button--primary {
-  background: var(--cs-color-accent, #4c8dff);
+  background: var(--cs-color-accent-strong);
   border-color: var(--cs-color-accent-strong, #2f6fe0);
   color: #fff;
 }
 
 .cs-button--primary:hover:not(:disabled) {
-  background: var(--cs-color-accent-strong, #2f6fe0);
+  background: #2f6fe0;
 }
 
 .cs-button--small {
@@ -257,6 +250,7 @@ dd {
 
 /* 状态徽标 */
 .cs-badge {
+  align-self: flex-start;
   display: inline-flex;
   align-items: center;
   padding: 4px 12px;
@@ -396,6 +390,50 @@ dd {
   font-size: var(--cs-font-size-sm, 12px);
 }
 
+@media (max-width: 720px) {
+  .cs-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .cs-table, .cs-table tbody, .cs-table tr {
+    display: block;
+  }
+
+  .cs-table tr {
+    padding: var(--cs-space-3);
+  }
+
+  .cs-table tr + tr {
+    border-top: 1px solid var(--cs-color-border);
+  }
+
+  .cs-table td {
+    display: grid;
+    grid-template-columns: 5em minmax(0, 1fr);
+    gap: var(--cs-space-2);
+    align-items: center;
+    min-width: 0;
+    padding: var(--cs-space-1) 0;
+    border: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-table td::before {
+    content: attr(data-label);
+    color: var(--cs-color-text-muted);
+    font-family: var(--cs-font-sans);
+  }
+
+  .cs-table__magnet button {
+    min-height: 34px;
+  }
+}
+
 /* 4. 页面级布局（page） */
 .cs-main {
   max-width: 1200px;
@@ -405,8 +443,26 @@ dd {
   gap: var(--cs-space-4, 16px);
 }
 
-.cs-card--wide {
-  min-width: 0;
+.cs-notice {
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 900px) {
+  .cs-main {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .cs-card--wide {
+    grid-column: 1 / -1;
+  }
+
+  .cs-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .cs-stats__item:nth-child(2) {
+    grid-column: span 2;
+  }
 }
 
 @media (max-width: 720px) {
