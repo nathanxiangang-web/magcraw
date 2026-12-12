@@ -1,12 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
-	"math"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -57,7 +58,18 @@ type donePayload struct {
 
 type emitter func(event string, data any)
 
-var errStopped = errors.New("stopped")
+var lastJobID atomic.Int64
+
+// Keep numeric IDs and snapshot names unique even if several fast jobs finish in one millisecond.
+func nextJobID() string {
+	for {
+		prev := lastJobID.Load()
+		id := max(time.Now().UnixMilli(), prev+1)
+		if lastJobID.CompareAndSwap(prev, id) {
+			return "j" + strconv.FormatInt(id, 10)
+		}
+	}
+}
 
 type Job struct {
 	ID       string
@@ -67,23 +79,28 @@ type Job struct {
 	Detail   bool
 	Created  time.Time
 
-	mu            sync.Mutex
-	hotWords      []string
-	state         string
-	stage         string
-	keyword       string
-	done          int
-	total         int
-	note          string
-	stopRequested bool
-	ended         bool
-	filtered      int
-	items         []Item
+	mu       sync.Mutex
+	hotWords []string
+	state    string
+	stage    string
+	keyword  string
+	done     int
+	total    int
+	note     string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	complete chan struct{}
+	filtered int
+	items    []Item
 }
 
 func newJob(keywords []string, hot, limit int, detail bool) *Job {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Job{
-		ID:       "j" + strconv.FormatInt(time.Now().UnixMilli(), 10),
+		ctx:      ctx,
+		cancel:   cancel,
+		complete: make(chan struct{}),
+		ID:       nextJobID(),
 		Keywords: keywords,
 		Hot:      hot,
 		Limit:    limit,
@@ -92,12 +109,6 @@ func newJob(keywords []string, hot, limit int, detail bool) *Job {
 		state:    "running",
 		total:    limit,
 	}
-}
-
-func (j *Job) finished() bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.ended
 }
 
 func (j *Job) createdAt() string {
@@ -148,24 +159,21 @@ func (j *Job) snapshotStatus() statusPayload {
 }
 
 func (j *Job) isRunning() bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return !j.ended
-}
-
-func (j *Job) stopped() bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.stopRequested
+	select {
+	case <-j.complete:
+		return false
+	default:
+		return true
+	}
 }
 
 func (j *Job) requestStop() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.ended {
+	if j.state != "running" {
 		return false
 	}
-	j.stopRequested = true
+	j.cancel()
 	return true
 }
 
@@ -197,9 +205,13 @@ func (j *Job) count() int {
 
 func (j *Job) finish(state string) {
 	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.ctx.Err() != nil {
+		state = "stopped"
+	}
 	j.state = state
-	j.ended = true
-	j.mu.Unlock()
+	j.cancel()
+	close(j.complete)
 }
 
 func (j *Job) snapshotItems() []Item {
@@ -220,17 +232,46 @@ var userAgents = []string{
 }
 
 type crawler struct {
-	client *http.Client
-	base   string
-	uaSeq  atomic.Uint64
+	client             *http.Client
+	base               string
+	uaSeq              atomic.Uint64
+	minDelay, maxDelay time.Duration
+	// Only the single active worker reads or updates the upstream retry deadline.
+	retryAt time.Time
 }
 
-func newCrawler() *crawler {
+func delaySetting(name string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw + "s")
+	if err != nil || d < time.Second {
+		return 0, fmt.Errorf("%s must be a number of seconds >= 1", name)
+	}
+	return d, nil
+}
+
+func newCrawler() (*crawler, error) {
+	minDelay, err := delaySetting("CI_DELAY_MIN", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	maxDelay, err := delaySetting("CI_DELAY_MAX", 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if maxDelay < minDelay {
+		return nil, errors.New("CI_DELAY_MAX must be >= CI_DELAY_MIN")
+	}
+
 	transport := &http.Transport{}
 	if proxy := strings.TrimSpace(os.Getenv("CI_PROXY")); proxy != "" {
-		if u, err := url.Parse(proxy); err == nil {
-			transport.Proxy = http.ProxyURL(u)
+		u, err := url.Parse(proxy)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+			return nil, errors.New("invalid CI_PROXY")
 		}
+		transport.Proxy = http.ProxyURL(u)
 	}
 
 	base := strings.TrimRight(strings.TrimSpace(os.Getenv("CI_BASE")), "/")
@@ -238,195 +279,218 @@ func newCrawler() *crawler {
 		base = "https://cilisousuo.co"
 	}
 
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return nil, errors.New("invalid CI_BASE")
+	}
 	return &crawler{
-		client: &http.Client{Transport: transport, Timeout: 30 * time.Second},
-		base:   base,
-	}
+		minDelay: minDelay,
+		maxDelay: maxDelay,
+		client:   &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		base:     base,
+	}, nil
 }
 
-// wait 先广播 delay 事件，再按该秒数实际休眠（3.000–15.000 秒均匀分布）。
-func (c *crawler) wait(j *Job, emit emitter, reason string) {
-	seconds := math.Round((3+rand.Float64()*12)*100) / 100
-	emit("delay", delayPayload{Seconds: seconds, Reason: reason})
-	time.Sleep(time.Duration(seconds * float64(time.Second)))
+// Respect Retry-After across retries and subsequent jobs, even after cancellation.
+func retryDeadline(value string, now time.Time) time.Time {
+	if seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32); err == nil {
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	deadline, _ := http.ParseTime(value)
+	return deadline
 }
 
-func (c *crawler) get(j *Job, emit emitter, path, reason string) (string, error) {
-	if j.stopped() {
-		return "", errStopped
+func (c *crawler) wait(j *Job, emit emitter, reason string) error {
+	if err := j.ctx.Err(); err != nil {
+		return err
 	}
-	c.wait(j, emit, reason)
-	if j.stopped() {
-		return "", errStopped
+	delay := c.minDelay
+	if c.maxDelay > c.minDelay {
+		delay += time.Duration(rand.Int64N(int64(c.maxDelay-c.minDelay) + 1))
 	}
+	if wait := time.Until(c.retryAt); wait > delay {
+		delay = wait
+		reason = "backoff"
+	}
+	emit("delay", delayPayload{Seconds: delay.Seconds(), Reason: reason})
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-j.ctx.Done():
+	case <-timer.C:
+	}
+	return j.ctx.Err()
+}
 
-	req, err := http.NewRequest(http.MethodGet, c.base+path, nil)
+const maxPageSize = 4 << 20
+
+// get returns the response body and whether a failed request is worth retrying.
+func (c *crawler) get(j *Job, path string) (string, bool, error) {
+	req, err := http.NewRequestWithContext(j.ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	req.Header.Set("User-Agent", userAgents[int(c.uaSeq.Add(1))%len(userAgents)])
+	req.Header.Set("User-Agent", userAgents[c.uaSeq.Add(1)%uint64(len(userAgents))])
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
-
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+		code := resp.StatusCode
+		if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
+			now := time.Now()
+			c.retryAt = retryDeadline(resp.Header.Get("Retry-After"), now)
+			if code == http.StatusTooManyRequests && !c.retryAt.After(now) {
+				c.retryAt = now.Add(30 * time.Second)
+			}
+		}
+		retry := code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
+		return "", retry, fmt.Errorf("upstream status %d", code)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageSize+1))
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
-	return string(body), nil
+	if len(body) > maxPageSize {
+		return "", false, errors.New("upstream page exceeds 4 MiB")
+	}
+	return string(body), false, nil
 }
 
 func (c *crawler) fetchHTML(j *Job, emit emitter, path string) (string, error) {
-	body, err := c.get(j, emit, path, "request")
-	if err == nil || errors.Is(err, errStopped) {
-		return body, err
+	for reason := "request"; ; reason = "retry" {
+		if err := c.wait(j, emit, reason); err != nil {
+			return "", err
+		}
+		body, retry, err := c.get(j, path)
+		if j.ctx.Err() != nil {
+			return "", j.ctx.Err()
+		}
+		if !retry || reason == "retry" {
+			return body, err
+		}
 	}
-	first := err
-
-	body, err = c.get(j, emit, path, "retry")
-	if err == nil || errors.Is(err, errStopped) {
-		return body, err
-	}
-	return "", fmt.Errorf("%v; retry: %v", first, err)
 }
 
-func (c *crawler) run(j *Job, emit emitter) {
-	state := "done"
-	failStreak := 0
-	defer func() {
-		if n := j.filteredCount(); n > 0 && state == "done" {
-			j.setNote(strconv.Itoa(n) + " 条被过滤（广告 / 小于100MB / 非 mp4）")
-		}
-		j.finish(state)
-		emit("status", j.snapshotStatus())
-		emit("done", donePayload{JobID: j.ID, Count: j.count(), Total: j.Limit, State: state})
-		persistJob(j)
-	}()
-
+func (c *crawler) run(j *Job, emit emitter) string {
 	emit("status", j.snapshotStatus())
-
 	keywords := j.Keywords
 	if len(keywords) == 0 {
 		j.setStage("hot", "")
 		emit("status", j.snapshotStatus())
-
 		body, err := c.fetchHTML(j, emit, "/search/hot")
-		if errors.Is(err, errStopped) {
-			state = "stopped"
-			return
-		}
 		if err != nil {
-			if fail(j, emit, &failStreak, err) {
-				state = "error"
+			if j.ctx.Err() != nil {
+				return "stopped"
 			}
-			return
+			j.setNote(err.Error())
+			return "error"
 		}
 		keywords = parseHotKeywords(body, j.Hot)
 		j.setHot(keywords)
 		if len(keywords) == 0 {
-			if fail(j, emit, &failStreak, errors.New("hot list empty")) {
-				state = "error"
-			}
-			return
+			j.setNote("hot list empty")
+			return "error"
 		}
-		failStreak = 0
+		// The keywords endpoint has no use for search or detail pages.
+		if !j.Detail {
+			return "done"
+		}
 	}
 
+	failStreak, failures := 0, 0
+	var lastFailure string
+	fail := func(err error) bool {
+		failStreak++
+		failures++
+		lastFailure = err.Error()
+		j.setNote(lastFailure)
+		emit("status", j.snapshotStatus())
+		return failStreak >= 3
+	}
+	pages := make(map[string]bool)
+	seen := make(map[string]bool)
 	for _, kw := range keywords {
-		if j.stopped() {
-			state = "stopped"
-			return
+		if j.ctx.Err() != nil {
+			return "stopped"
 		}
 		if j.count() >= j.Limit {
 			break
 		}
-
 		j.setStage("list", kw)
 		emit("status", j.snapshotStatus())
-
 		body, err := c.fetchHTML(j, emit, "/search?q="+url.QueryEscape(kw))
-		if errors.Is(err, errStopped) {
-			state = "stopped"
-			return
+		if j.ctx.Err() != nil {
+			return "stopped"
 		}
 		if err != nil {
-			if fail(j, emit, &failStreak, err) {
-				state = "error"
-				return
+			if fail(err) {
+				return "error"
 			}
 			continue
 		}
-
 		entries := parseListPage(body)
 		if len(entries) == 0 {
-			if fail(j, emit, &failStreak, errors.New("no entries parsed from list page")) {
-				state = "error"
-				return
+			if fail(errors.New("no entries parsed from list page")) {
+				return "error"
 			}
 			continue
 		}
 		failStreak = 0
-
 		for _, e := range entries {
-			if j.stopped() {
-				state = "stopped"
-				return
+			if j.ctx.Err() != nil {
+				return "stopped"
 			}
 			if j.count() >= j.Limit {
 				break
 			}
-			if !j.Detail {
-				// 无详情页就拿不到磁链，而无磁链的条目不上屏、不入导出
+			if pages[e.Page] {
 				continue
 			}
-			// 列表页就能判定的两项：标题/文件名里的广告、明显小于阈值的种子
 			if isAdText(e.Title) || isAdText(e.Filename) {
 				j.addFiltered()
 				continue
 			}
-			if n := sizeToBytes(e.ListSize); n > 0 && n < minSeedBytes {
+			if n := sizeToBytes(e.ListSize); n > 0 && n <= minSeedBytes {
 				j.addFiltered()
 				continue
 			}
-
 			j.setStage("detail", kw)
 			emit("status", j.snapshotStatus())
-
 			detailBody, err := c.fetchHTML(j, emit, "/magnet/"+url.PathEscape(e.Page))
-			if errors.Is(err, errStopped) {
-				state = "stopped"
-				return
+			if j.ctx.Err() != nil {
+				return "stopped"
 			}
 			if err != nil {
-				if fail(j, emit, &failStreak, err) {
-					state = "error"
-					return
+				if fail(err) {
+					return "error"
 				}
 				continue
 			}
-
+			failStreak = 0
+			pages[e.Page] = true
 			detail := parseDetailPage(detailBody)
 			if detail.Magnet == "" {
 				j.setNote("no magnet on " + e.Page)
 				emit("status", j.snapshotStatus())
-				failStreak = 0
 				continue
 			}
 			if reason := filterSeed(e, detail); reason != "" {
 				j.addFiltered()
 				j.setNote(reason + " on " + e.Page)
 				emit("status", j.snapshotStatus())
-				failStreak = 0
 				continue
 			}
-			failStreak = 0
-
+			key := detail.Btih
+			if key == "" {
+				key = detail.Magnet
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			item := Item{
 				Keyword:  kw,
 				Page:     e.Page,
@@ -443,35 +507,55 @@ func (c *crawler) run(j *Job, emit emitter) {
 			emit("status", j.snapshotStatus())
 		}
 	}
+	if failures > 0 {
+		j.setNote(fmt.Sprintf("%d 次请求或解析失败，最后一次为 %s", failures, lastFailure))
+		if j.count() == 0 {
+			return "error"
+		}
+	} else if n := j.filteredCount(); n > 0 {
+		j.setNote(strconv.Itoa(n) + " 条被过滤（广告 / 不超过 100MB / 非 mp4 等）")
+	}
+	return "done"
 }
 
-func fail(j *Job, emit emitter, streak *int, err error) bool {
-	*streak = *streak + 1
-	j.setNote(err.Error())
-	emit("status", j.snapshotStatus())
-	return *streak >= 3
-}
-
-func persistJob(j *Job) {
-	items := j.snapshotItems()
-	if err := os.MkdirAll("data", 0o755); err != nil {
+func persistJob(j *Job, dir string) {
+	if dir == "" || !j.Detail {
 		return
 	}
-	body, err := json.MarshalIndent(items, "", "  ")
+	if err := writeSnapshot(j, dir); err != nil {
+		log.Printf("persist job %s: %v", j.ID, err)
+	}
+}
+
+func writeSnapshot(j *Job, dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".job-*.tmp")
 	if err != nil {
-		return
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	err = enc.Encode(j.snapshotItems())
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
 	}
 	name := "job-" + strings.TrimPrefix(j.ID, "j") + ".json"
-	_ = os.WriteFile(filepath.Join("data", name), body, 0o644)
+	return os.Rename(f.Name(), filepath.Join(dir, name))
 }
 
 var (
 	// 列表页每个结果是一个 <li class="item"> 块，字段在块内、磁链锚点（<a class="link" href="/magnet/{id}">）在块尾
-	listItemRe  = regexp.MustCompile(`(?is)<li[^>]*class="[^"]*\bitem\b[^"]*"[^>]*>(.*?)</li>`)
-	listIDRe    = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*\blink\b[^"]*"[^>]*href="(?:https?://[^/"]+)?/magnet/([^"/?#]+)"`)
-	listTitleRe = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*result-title[^"]*"[^>]*>(.*?)</div>`)
-	listFileRe  = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*filename[^"]*"[^>]*>(.*?)</div>`)
-	listSizeRe  = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*\bsize\b[^"]*"[^>]*>(.*?)</div>`)
+	listItemRe   = regexp.MustCompile(`(?is)<li[^>]*class="[^"]*\bitem\b[^"]*"[^>]*>(.*?)</li>`)
+	listIDRe     = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*\blink\b[^"]*"[^>]*href="(?:https?://[^/"]+)?/magnet/([^"/?#]+)"`)
+	listTitleRe  = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*result-title[^"]*"[^>]*>(.*?)</div>`)
+	listFileRe   = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*filename[^"]*"[^>]*>(.*?)</div>`)
+	listSizeRe   = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*\bsize\b[^"]*"[^>]*>(.*?)</div>`)
 	hotKeywordRe = regexp.MustCompile(`(?is)href="[^"]*[?&]q=([^"&]+)[^"]*"`)
 	sizeRe       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|[KMGT]B))`)
 	detailSizeRe = regexp.MustCompile(`(?is)(?:文件大小|文件尺寸|大小|file\s*size|size)\s*[:：]?\s*(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|[KMGT]B))`)
@@ -506,30 +590,32 @@ func firstMatch(re *regexp.Regexp, s string) string {
 	if len(m) < 2 {
 		return ""
 	}
-	return strings.TrimSpace(html.UnescapeString(m[1]))
+	return strings.Clone(strings.TrimSpace(html.UnescapeString(m[1])))
 }
 
 func parseHotKeywords(body string, n int) []string {
 	if n <= 0 {
 		return nil
 	}
-	matches := hotKeywordRe.FindAllStringSubmatch(body, -1)
 	out := make([]string, 0, n)
-	seen := make(map[string]bool, len(matches))
-	for _, m := range matches {
-		kw, err := url.QueryUnescape(m[1])
+	seen := make(map[string]bool, n)
+	for len(out) < n {
+		m := hotKeywordRe.FindStringSubmatchIndex(body)
+		if m == nil {
+			break
+		}
+		raw := body[m[2]:m[3]]
+		body = body[m[1]:]
+		kw, err := url.QueryUnescape(raw)
 		if err != nil {
-			kw = m[1]
+			kw = raw
 		}
 		kw = strings.TrimSpace(html.UnescapeString(kw))
 		if kw == "" || seen[kw] {
 			continue
 		}
 		seen[kw] = true
-		out = append(out, kw)
-		if len(out) >= n {
-			break
-		}
+		out = append(out, strings.Clone(kw))
 	}
 	return out
 }
@@ -566,7 +652,7 @@ func parseDetailPage(body string) detailInfo {
 	var d detailInfo
 	if raw := magnetRe.FindString(body); raw != "" {
 		// 详情页把 & 转义成 &amp;，契约要求还原为完整磁链
-		d.Magnet = html.UnescapeString(raw)
+		d.Magnet = strings.Clone(html.UnescapeString(raw))
 	}
 	if btih := btihRe.FindStringSubmatch(d.Magnet); len(btih) == 2 {
 		d.Btih = strings.ToLower(btih[1])
@@ -606,7 +692,7 @@ func parseFileList(body string) []string {
 	var out []string
 	for _, m := range fileRowRe.FindAllStringSubmatch(body, -1) {
 		name := cleanText(m[1])
-		if name == "" || sizeRe.MatchString(name) {
+		if name == "" || sizeRe.FindString(name) == name {
 			continue
 		}
 		out = append(out, name)
@@ -679,16 +765,21 @@ func filterSeed(e listEntry, d detailInfo) string {
 	switch {
 	case size == 0:
 		return "size unknown"
-	case size < minSeedBytes:
-		return "under 100MB"
+	case size <= minSeedBytes:
+		return "at or below 100MB"
+	}
+	for _, name := range d.Files {
+		if isAdText(name) {
+			return "ad"
+		}
 	}
 	if hasMp4(d.Files) {
 		return ""
 	}
-	if len(d.Files) == 0 && strings.Contains(strings.ToLower(e.Filename), ".mp4") {
-		return ""
-	}
 	if len(d.Files) == 0 {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(e.Filename)), ".mp4") {
+			return ""
+		}
 		return "file list unavailable"
 	}
 	return "no mp4"

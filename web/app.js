@@ -19,7 +19,9 @@
   var ERROR_TEXT = {
     no_keywords: '请填写关键词，或给出热榜条数',
     bad_limit: '条数上限需在 1–24 之间',
-    bad_hot: '热榜条数需在 0–50 之间',
+    bad_hot: '热榜条数需在 1–50 之间',
+    unauthorized: '登录已失效，请刷新页面重新登录',
+    rate_limited: '请求过于频繁，请稍后重试',
     job_running: '已有任务正在运行，请先停止',
     bad_request: '请求格式有误'
   };
@@ -29,7 +31,6 @@
     keywords: document.getElementById('keywords-input'),
     hot: document.getElementById('hot-input'),
     limit: document.getElementById('limit-input'),
-    detail: document.getElementById('detail-toggle'),
     submit: document.getElementById('job-submit'),
     stop: document.getElementById('job-stop'),
     formError: document.getElementById('form-error'),
@@ -41,6 +42,7 @@
     delay: document.getElementById('progress-delay'),
     note: document.getElementById('progress-note'),
     summary: document.getElementById('result-summary'),
+    columns: document.querySelectorAll('#result-table thead th'),
     body: document.getElementById('result-body'),
     empty: document.getElementById('result-empty'),
     copyAll: document.getElementById('copy-all'),
@@ -52,6 +54,8 @@
   var jobId = '';
   var source = null;
   var running = false;
+  var timer = null;
+  var seen = new Set();
 
   function showError(message) {
     els.formError.textContent = message;
@@ -71,9 +75,43 @@
     els.state.setAttribute('data-state', state || 'idle');
   }
 
+  function clearDelay() {
+    window.clearInterval(timer);
+    timer = null;
+    els.delay.textContent = '—';
+  }
+
   function setDelay(seconds, reason) {
-    var suffix = reason === 'retry' ? '（重试）' : '';
-    els.delay.textContent = seconds.toFixed(2) + ' 秒' + suffix;
+    clearDelay();
+    var end = Date.now() + seconds * 1000;
+    var suffix = reason === 'backoff' ? '（上游要求等待）' : reason === 'retry' ? '（重试）' : '';
+    function tick() {
+      var left = (end - Date.now()) / 1000;
+      if (left <= 0) {
+        clearDelay();
+        els.delay.textContent = '请求中…';
+        return;
+      }
+      els.delay.textContent = left.toFixed(1) + ' 秒' + suffix;
+    }
+    timer = window.setInterval(tick, 100);
+    tick();
+  }
+
+  function selectJob(id) {
+    if (jobId === id) {
+      return;
+    }
+    jobId = id;
+    items = [];
+    seen.clear();
+    els.body.textContent = '';
+    els.keyword.textContent = '—';
+    els.stage.textContent = '—';
+    els.done.textContent = '0';
+    clearDelay();
+    setNote('');
+    updateSummary();
   }
 
   function setNote(note) {
@@ -96,6 +134,7 @@
     if (className) {
       td.className = className;
     }
+    td.dataset.label = els.columns[row.cells.length].textContent;
     row.appendChild(td);
     return td;
   }
@@ -110,8 +149,8 @@
     cell(row, item.date, 'cs-table__mono');
     cell(row, item.btih, 'cs-table__mono');
 
-    var magnetCell = document.createElement('td');
-    magnetCell.className = 'cs-table__magnet';
+    var magnetCell = cell(row, '', 'cs-table__magnet');
+    magnetCell.textContent = '';
     var copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'cs-button cs-button--tiny';
@@ -120,7 +159,6 @@
       copyText(item.magnet, copy);
     });
     magnetCell.appendChild(copy);
-    row.appendChild(magnetCell);
 
     els.body.appendChild(row);
   }
@@ -129,6 +167,11 @@
     if (!item || !item.magnet) {
       return;
     }
+    var key = item.btih || item.magnet;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
     items.push(item);
     renderItem(item);
     els.done.textContent = String(items.length);
@@ -149,13 +192,11 @@
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, function () {
-        legacyCopy(text);
-        done();
+        if (legacyCopy(text)) done();
       });
       return;
     }
-    legacyCopy(text);
-    done();
+    if (legacyCopy(text)) done();
   }
 
   function legacyCopy(text) {
@@ -167,17 +208,19 @@
     document.body.appendChild(area);
     area.select();
     try {
-      document.execCommand('copy');
+      if (document.execCommand('copy')) return true;
     } catch (err) {
-      showError('复制失败，请手动选中磁链复制');
+      // Some browsers disable programmatic access to the clipboard.
+    } finally {
+      document.body.removeChild(area);
     }
-    document.body.removeChild(area);
+    showError('复制失败，请允许剪贴板访问或导出结果');
+    return false;
   }
 
   function handleStatus(data) {
-    if (data.job_id) {
-      jobId = data.job_id;
-    }
+    selectJob(data.job_id || '');
+    if (data.state !== 'running') clearDelay();
     setState(data.state);
     els.stage.textContent = STAGE_TEXT[data.stage] || data.stage || '—';
     els.keyword.textContent = data.keyword || '—';
@@ -188,12 +231,9 @@
   }
 
   function handleDone(data) {
-    if (data.job_id) {
-      jobId = data.job_id;
-    }
+    if (data.job_id !== jobId) return;
     setState(data.state || 'done');
-
-    els.delay.textContent = '—';
+    clearDelay();
     if (typeof data.count === 'number') {
       els.done.textContent = String(data.count);
     }
@@ -218,6 +258,11 @@
       setDelay(Number(data.seconds) || 0, data.reason);
     });
 
+    source.addEventListener('snapshot', function (event) {
+      var data = JSON.parse(event.data);
+      if (data.job_id === jobId) data.items.forEach(appendItem);
+    });
+
     source.addEventListener('item', function (event) {
       appendItem(JSON.parse(event.data));
     });
@@ -227,9 +272,8 @@
     });
 
     source.onerror = function () {
-      if (running) {
-        setNote('实时连接中断，正在重连…');
-      }
+      clearDelay();
+      setNote('实时连接中断，正在重连…');
     };
   }
 
@@ -251,11 +295,19 @@
     var keywords = parseKeywords(els.keywords.value);
     var hot = Number(els.hot.value) || 0;
     var limit = Number(els.limit.value) || 0;
+    if (!keywords.length && (!Number.isInteger(hot) || hot < 1 || hot > 50)) {
+      showError(ERROR_TEXT.bad_hot);
+      return;
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 24) {
+      showError(ERROR_TEXT.bad_limit);
+      return;
+    }
     var payload = {
       keywords: keywords,
       hot: keywords.length > 0 ? 0 : hot,
       limit: limit,
-      detail: els.detail.checked
+      detail: true
     };
 
     els.submit.disabled = true;
@@ -273,32 +325,24 @@
         });
       })
       .then(function (result) {
-        if (result.status === 201) {
-          jobId = result.body.job_id || '';
-          items = [];
-          els.body.textContent = '';
-          els.keyword.textContent = '—';
-          els.stage.textContent = '—';
-          els.delay.textContent = '—';
-          setNote('');
-          updateSummary();
-          setState('running');
-          setRunning(true);
-          return;
-        }
-        if (result.status === 409) {
-          jobId = result.body.job_id || '';
-          setState('running');
-          setRunning(true);
-          showError(ERROR_TEXT.job_running);
+        if (result.status === 201 || result.status === 409) {
+          // The first status/delay event can arrive before the POST response.
+          if (result.body.job_id !== jobId) {
+            selectJob(result.body.job_id);
+            setState('running');
+            setRunning(true);
+          } else {
+            setRunning(running);
+          }
+          if (result.status === 409) showError(ERROR_TEXT.job_running);
           return;
         }
         showError(ERROR_TEXT[result.body.error] || '提交失败（HTTP ' + result.status + '）');
-        setRunning(false);
+        setRunning(running);
       })
       .catch(function () {
         showError('提交失败，请检查服务是否可用');
-        setRunning(false);
+        setRunning(running);
       });
   }
 
@@ -307,21 +351,33 @@
       return;
     }
     els.stop.disabled = true;
-    fetch('/api/job/' + encodeURIComponent(jobId) + '/stop', { method: 'POST' })
+    var stopping = jobId;
+    fetch('/api/job/' + encodeURIComponent(stopping) + '/stop', { method: 'POST' })
       .then(function (response) {
         return response.json();
       })
       .then(function (body) {
-        if (!body.stopped) {
+        if (jobId !== stopping) return;
+        if (body.error) {
+          showError(ERROR_TEXT[body.error] || '停止请求失败，请重试');
+          setRunning(running);
+        } else if (!body.stopped) {
           setRunning(false);
         }
       })
       .catch(function () {
-        els.stop.disabled = false;
+        if (jobId !== stopping) return;
+        setRunning(running);
         showError('停止请求失败，请重试');
       });
   }
 
+  function updateMode() {
+    els.hot.disabled = parseKeywords(els.keywords.value).length > 0;
+  }
+
+  els.keywords.addEventListener('input', updateMode);
+  updateMode();
   els.form.addEventListener('submit', submitJob);
   els.stop.addEventListener('click', stopJob);
   els.copyAll.addEventListener('click', function () {

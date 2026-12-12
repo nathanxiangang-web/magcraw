@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,13 +16,7 @@ import (
 	"time"
 )
 
-func decodeJSON(r *http.Request, v any) error {
-	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
-}
-
-// v1 是对外（第三方网站）调用的稳定接口层：CORS + API Key + 限流 + 按 job_id 回查。
-// 页面用的 /api/* 保持原样，不加鉴权，只监听本机/局域网。
-
+// v1 是对外调用的稳定接口层。面板与 v1 共享密钥和限流配额。
 const (
 	maxSyncWaitSeconds = 120
 	maxSyncLimit       = 5
@@ -46,8 +44,21 @@ func (s *server) startJob(keywords []string, hot, limit int, detail bool) (*Job,
 	}
 	s.jobMu.Unlock()
 
-	go s.crawl.run(j, s.hub.broadcast)
+	go s.runJob(j)
 	return j, ""
+}
+
+func (s *server) runJob(j *Job) {
+	emit := func(event string, data any) { s.hub.broadcast(j.ID, event, data) }
+	state := s.crawl.run(j, emit)
+	persistJob(j, s.dataDir)
+	// Publish terminal events before allowing the next job to take over the panel.
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	j.finish(state)
+	st := j.snapshotStatus()
+	emit("status", st)
+	emit("done", st.donePayload())
 }
 
 func (s *server) jobByID(id string) *Job {
@@ -82,7 +93,7 @@ func newAPIV1(s *server) *apiV1 {
 	}
 	perMin := 60
 	if v := strings.TrimSpace(os.Getenv("CI_RATE_LIMIT")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			perMin = n
 		}
 	}
@@ -100,22 +111,39 @@ func (a *apiV1) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/jobs/{id}", g(a.handleJobStatus))
 	mux.HandleFunc("GET /api/v1/jobs/{id}/results", g(a.handleJobResults))
 	mux.HandleFunc("GET /api/v1/jobs/{id}/events", g(a.handleJobEvents))
+	mux.HandleFunc("POST /api/v1/jobs/{id}/stop", g(a.handleStopJob))
 	mux.HandleFunc("GET /api/v1/search", g(a.handleSyncSearch))
 	mux.HandleFunc("GET /api/v1/hot", g(a.handleHot))
 }
 
 func (a *apiV1) guard(next http.HandlerFunc) http.HandlerFunc {
+	return a.protect(next, false, true)
+}
+
+// Basic authentication on the panel also works with native EventSource and download links.
+// Programmatic callers can keep using the two API key headers.
+func (a *apiV1) protect(next http.HandlerFunc, panel, limited bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a.applyCORS(w, r)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		w.Header().Set("Cache-Control", "no-store")
 		if a.key != "" && !a.authorized(r) {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "")
-			return
+			user, pass, ok := r.BasicAuth()
+			if !panel || !ok || user != "magcraw" || !a.validKey(pass) {
+				if panel {
+					w.Header().Set("WWW-Authenticate", `Basic realm="magcraw", charset="UTF-8"`)
+				}
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "")
+				return
+			}
 		}
-		if a.rl != nil && !a.rl.allow(clientIP(r)) {
+		// Browsers attach cached Basic credentials to same-host requests automatically.
+		if panel && r.Method == http.MethodPost && r.Header.Get("Origin") != "" {
+			origin, err := url.Parse(r.Header.Get("Origin"))
+			if err != nil || !strings.EqualFold(origin.Host, r.Host) {
+				writeJSONError(w, http.StatusForbidden, "bad_origin", "")
+				return
+			}
+		}
+		if limited && a.rl != nil && !a.rl.allow(clientIP(r)) {
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "")
 			return
 		}
@@ -125,12 +153,14 @@ func (a *apiV1) guard(next http.HandlerFunc) http.HandlerFunc {
 
 func (a *apiV1) applyCORS(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
+	if len(a.origins) > 0 {
+		w.Header().Add("Vary", "Origin")
+	}
 	switch {
-	case len(a.origins) == 0:
+	case len(a.origins) == 0 || contains(a.origins, "*"):
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	case origin != "" && contains(a.origins, origin):
 		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Add("Vary", "Origin")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
@@ -138,12 +168,16 @@ func (a *apiV1) applyCORS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-API-Version", "v1")
 }
 
+func (a *apiV1) validKey(key string) bool {
+	return subtle.ConstantTimeCompare([]byte(key), []byte(a.key)) == 1
+}
+
 func (a *apiV1) authorized(r *http.Request) bool {
-	if strings.TrimSpace(r.Header.Get("X-API-Key")) == a.key {
+	if a.validKey(strings.TrimSpace(r.Header.Get("X-API-Key"))) {
 		return true
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")) == a.key
+		return a.validKey(strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")))
 	}
 	return false
 }
@@ -165,10 +199,11 @@ func clientIP(r *http.Request) string {
 }
 
 type rateLimiter struct {
-	mu     sync.Mutex
-	hits   map[string][]time.Time
-	limit  int
-	window time.Duration
+	mu        sync.Mutex
+	hits      map[string][]time.Time
+	limit     int
+	window    time.Duration
+	nextSweep time.Time
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
@@ -176,52 +211,54 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 }
 
 func (l *rateLimiter) allow(key string) bool {
-	now := time.Now()
-	cut := now.Add(-l.window)
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.allowAt(key, time.Now())
+}
 
-	kept := make([]time.Time, 0, len(l.hits[key])+1)
-	for _, t := range l.hits[key] {
-		if t.After(cut) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) >= l.limit {
-		l.hits[key] = kept
-		return false
-	}
-	l.hits[key] = append(kept, now)
-
-	if len(l.hits) > 4096 {
-		for k, v := range l.hits {
-			if len(v) == 0 {
+// Timestamps are ordered. Evict stale clients at most once per window,
+// instead of scanning every IP on each request once the map grows.
+func (l *rateLimiter) allowAt(key string, now time.Time) bool {
+	cut := now.Add(-l.window)
+	if !now.Before(l.nextSweep) {
+		for k, times := range l.hits {
+			if len(times) == 0 || !times[len(times)-1].After(cut) {
 				delete(l.hits, k)
 			}
 		}
+		l.nextSweep = now.Add(l.window)
 	}
+	hits := l.hits[key]
+	for len(hits) > 0 && !hits[0].After(cut) {
+		hits = hits[1:]
+	}
+	if len(hits) >= l.limit {
+		return false
+	}
+	l.hits[key] = append(hits, now)
 	return true
 }
 
 // ---- handlers ----
 
 type v1JobResponse struct {
-	JobID       string `json:"job_id"`
-	State       string `json:"state"`
-	Stage       string `json:"stage"`
-	Keyword     string `json:"keyword"`
-	Done        int    `json:"done"`
-	Total       int    `json:"total"`
-	Count       int    `json:"count"`
-	Note        string `json:"note"`
+	JobID       string   `json:"job_id"`
+	State       string   `json:"state"`
+	Stage       string   `json:"stage"`
+	Keyword     string   `json:"keyword"`
+	Done        int      `json:"done"`
+	Total       int      `json:"total"`
+	Count       int      `json:"count"`
+	Note        string   `json:"note"`
 	HotKeywords []string `json:"hot_keywords,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	ResultsURL  string `json:"results_url"`
-	PollURL     string `json:"poll_url"`
+	CreatedAt   string   `json:"created_at"`
+	ResultsURL  string   `json:"results_url"`
+	PollURL     string   `json:"poll_url"`
 }
 
 type v1SearchResponse struct {
+	Error string `json:"error,omitempty"`
+	Note  string `json:"note,omitempty"`
 	JobID string `json:"job_id"`
 	State string `json:"state"`
 	Count int    `json:"count"`
@@ -254,6 +291,15 @@ func (a *apiV1) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, a.jobStatus(j))
 }
 
+func (a *apiV1) handleStopJob(w http.ResponseWriter, r *http.Request) {
+	j := a.s.jobByID(r.PathValue("id"))
+	if j == nil {
+		writeJSONError(w, http.StatusNotFound, "job_not_found", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"stopped": j.requestStop()})
+}
+
 func (a *apiV1) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 	j := a.s.jobByID(r.PathValue("id"))
 	if j == nil {
@@ -269,21 +315,22 @@ func (a *apiV1) handleJobResults(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "job_not_found", "")
 		return
 	}
-	st := j.snapshotStatus()
-	writeJSON(w, http.StatusOK, v1SearchResponse{
-		JobID: j.ID,
-		State: st.State,
-		Count: j.count(),
-		Items: j.snapshotItems(),
-	})
+	writeJSON(w, http.StatusOK, j.results())
+}
+
+func (j *Job) results() v1SearchResponse {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return v1SearchResponse{JobID: j.ID, State: j.state, Count: len(j.items), Items: append([]Item{}, j.items...), Note: j.note}
 }
 
 func (a *apiV1) handleJobEvents(w http.ResponseWriter, r *http.Request) {
-	if j := a.s.jobByID(r.PathValue("id")); j == nil {
+	j := a.s.jobByID(r.PathValue("id"))
+	if j == nil {
 		writeJSONError(w, http.StatusNotFound, "job_not_found", "")
 		return
 	}
-	a.s.handleEvents(w, r)
+	a.s.streamEvents(w, r, j)
 }
 
 func (a *apiV1) handleSyncSearch(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +347,13 @@ func (a *apiV1) handleSyncSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "job_running", runningID)
 		return
 	}
-	a.waitJob(w, r, j, wait)
+	if !waitForJob(r.Context(), j, time.Duration(wait)*time.Second) {
+		return
+	}
+	result := j.results()
+	code, resultError := syncStatus(result.State)
+	result.Error = resultError
+	writeJSON(w, code, result)
 }
 
 func (a *apiV1) handleHot(w http.ResponseWriter, r *http.Request) {
@@ -312,52 +365,43 @@ func (a *apiV1) handleHot(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "job_running", runningID)
 		return
 	}
-	deadline := time.After(time.Duration(wait) * time.Second)
-	tick := time.NewTicker(300 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-deadline:
-			writeJSON(w, http.StatusGatewayTimeout, map[string]any{
-				"error": "timeout", "job_id": j.ID, "keywords": j.snapshotHot(),
-			})
-			return
-		case <-r.Context().Done():
-			return
-		case <-tick.C:
-			if j.finished() {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"job_id": j.ID, "count": len(j.snapshotHot()), "keywords": j.snapshotHot(),
-				})
-				return
-			}
-		}
+	if !waitForJob(r.Context(), j, time.Duration(wait)*time.Second) {
+		return
 	}
+	st := j.snapshotStatus()
+	words := j.snapshotHot()
+	code, errCode := syncStatus(st.State)
+	response := map[string]any{"job_id": j.ID, "state": st.State, "count": len(words), "keywords": words}
+	if errCode != "" {
+		response["error"] = errCode
+	}
+	if st.Note != "" {
+		response["note"] = st.Note
+	}
+	writeJSON(w, code, response)
 }
 
-func (a *apiV1) waitJob(w http.ResponseWriter, r *http.Request, j *Job, waitSeconds int) {
-	deadline := time.After(time.Duration(waitSeconds) * time.Second)
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-deadline:
-			st := j.snapshotStatus()
-			writeJSON(w, http.StatusGatewayTimeout, v1SearchResponse{
-				JobID: j.ID, State: st.State, Count: j.count(), Items: j.snapshotItems(),
-			})
-			return
-		case <-r.Context().Done():
-			return
-		case <-tick.C:
-			if j.finished() {
-				st := j.snapshotStatus()
-				writeJSON(w, http.StatusOK, v1SearchResponse{
-					JobID: j.ID, State: st.State, Count: j.count(), Items: j.snapshotItems(),
-				})
-				return
-			}
-		}
+// A client timeout only ends the wait. The job remains available by ID.
+func waitForJob(ctx context.Context, j *Job, wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-j.complete:
+	case <-timer.C:
+	}
+	return ctx.Err() == nil
+}
+
+func syncStatus(state string) (int, string) {
+	switch state {
+	case "running":
+		return http.StatusGatewayTimeout, "timeout"
+	case "error":
+		return http.StatusBadGateway, "upstream_error"
+	default:
+		return http.StatusOK, ""
 	}
 }
 
@@ -371,7 +415,7 @@ func (a *apiV1) jobStatus(j *Job) v1JobResponse {
 		Keyword:     st.Keyword,
 		Done:        st.Done,
 		Total:       st.Total,
-		Count:       j.count(),
+		Count:       st.Done,
 		Note:        st.Note,
 		HotKeywords: j.snapshotHot(),
 		CreatedAt:   j.createdAt(),
@@ -382,12 +426,16 @@ func (a *apiV1) jobStatus(j *Job) v1JobResponse {
 
 func parseJobRequest(r *http.Request) (jobRequest, string) {
 	var req jobRequest
-	if err := decodeJSON(r, &req); err != nil {
+	const maxBody = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil || len(body) > maxBody || json.Unmarshal(body, &req) != nil {
 		return req, "bad_request"
 	}
 	keywords := make([]string, 0, len(req.Keywords))
+	seen := make(map[string]bool, len(req.Keywords))
 	for _, k := range req.Keywords {
-		if k = strings.TrimSpace(k); k != "" {
+		if k = strings.TrimSpace(k); k != "" && !seen[k] {
+			seen[k] = true
 			keywords = append(keywords, k)
 		}
 	}
@@ -399,6 +447,9 @@ func parseJobRequest(r *http.Request) (jobRequest, string) {
 	}
 	if req.Hot < 0 || req.Hot > 50 {
 		return req, "bad_hot"
+	}
+	if req.Detail != nil && !*req.Detail && len(keywords) > 0 {
+		return req, "bad_detail"
 	}
 	req.Keywords = keywords
 	if req.Detail == nil {
@@ -442,38 +493,51 @@ func (a *apiV1) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 			"magnet":    map[string]any{"type": "string", "description": "完整 magnet 链接"},
 		},
 	}
+	id := []map[string]any{{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string"}}}
+	ok := map[string]any{"200": map[string]any{"description": "OK"}}
+	syncResponses := map[string]any{
+		"200": map[string]any{"description": "OK"},
+		"409": map[string]any{"description": "任务已在运行"},
+		"502": map[string]any{"description": "上游错误"},
+		"504": map[string]any{"description": "等待超时，返回 job_id 与已有结果"},
+	}
+	security := []map[string][]string{}
+	if a.key != "" {
+		security = []map[string][]string{{"ApiKeyAuth": {}}, {"BearerAuth": {}}}
+	}
 	params := []map[string]any{{"name": "q", "in": "query", "required": true, "schema": map[string]any{"type": "string"}}}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"openapi": "3.0.3",
 		"info": map[string]any{
 			"title":       "magnet-crawler API",
 			"version":     "v1",
-			"description": "抓取结果统一按规则过滤：仅 .mp4、单种子 >100MB、剔除广告。任务串行执行，每次上游请求前随机等待 3–15 秒。",
+			"description": fmt.Sprintf("仅 .mp4、单种子 >100MB、剔除广告。串行抓取，每次请求前等待 %s–%s，限流时延长。", a.s.crawl.minDelay, a.s.crawl.maxDelay),
 		},
-		"servers": []map[string]any{{"url": "http://127.0.0.1:8900"}},
+		"servers": []map[string]any{{"url": "/"}},
 		"components": map[string]any{
 			"securitySchemes": map[string]any{
+				"BearerAuth": map[string]any{"type": "http", "scheme": "bearer"},
 				"ApiKeyAuth": map[string]any{"type": "apiKey", "in": "header", "name": "X-API-Key"},
 			},
 			"schemas": map[string]any{"Item": items},
 		},
-		"security": []map[string]any{{"ApiKeyAuth": []string{}}},
+		"security": security,
 		"paths": map[string]any{
-			"/api/v1/health": map[string]any{"get": map[string]any{"summary": "健康检查"}},
+			"/api/v1/health": map[string]any{"get": map[string]any{"summary": "健康检查", "responses": ok}},
 			"/api/v1/jobs": map[string]any{"post": map[string]any{
 				"summary": "创建抓取任务（异步）",
 				"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{
-					"schema": map[string]any{"type": "object", "properties": map[string]any{
+					"schema": map[string]any{"type": "object", "required": []string{"limit"}, "properties": map[string]any{
 						"keywords": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 						"hot":      map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
 						"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": 24},
-						"detail":   map[string]any{"type": "boolean", "default": true},
+						"detail":   map[string]any{"type": "boolean", "default": true, "description": "false 仅适用于只取热榜关键词"},
 					}},
 				}}},
 				"responses": map[string]any{"202": map[string]any{"description": "任务已创建"}, "409": map[string]any{"description": "已有任务在跑"}},
 			}},
-			"/api/v1/jobs/{id}": map[string]any{"get": map[string]any{"summary": "查询任务状态（轮询）"}},
-			"/api/v1/jobs/{id}/results": map[string]any{"get": map[string]any{"summary": "取任务结果", "responses": map[string]any{
+			"/api/v1/jobs/{id}": map[string]any{"get": map[string]any{"summary": "查询任务状态（轮询）", "parameters": id, "responses": ok}},
+			"/api/v1/jobs/{id}/results": map[string]any{"get": map[string]any{"parameters": id, "summary": "取任务结果", "responses": map[string]any{
 				"200": map[string]any{"description": "OK", "content": map[string]any{"application/json": map[string]any{
 					"schema": map[string]any{"type": "object", "properties": map[string]any{
 						"job_id": map[string]any{"type": "string"},
@@ -483,15 +547,20 @@ func (a *apiV1) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 					}},
 				}}},
 			}}},
-			"/api/v1/jobs/{id}/events": map[string]any{"get": map[string]any{"summary": "SSE 实时事件"}},
+			"/api/v1/jobs/{id}/events": map[string]any{"get": map[string]any{"summary": "SSE 实时事件", "parameters": id, "responses": ok}},
+			"/api/v1/jobs/{id}/stop":   map[string]any{"post": map[string]any{"summary": "停止任务", "parameters": id, "responses": ok}},
 			"/api/v1/search": map[string]any{"get": map[string]any{
-				"summary": "同步抓取（最长 120 秒，limit ≤ 5）",
+				"summary":   "同步抓取（最长 120 秒，limit ≤ 5）",
+				"responses": syncResponses,
 				"parameters": append(params,
-					map[string]any{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer", "default": 2, "maximum": 5}},
-					map[string]any{"name": "wait", "in": "query", "schema": map[string]any{"type": "integer", "default": 45, "maximum": 120}},
+					map[string]any{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer", "default": 2, "minimum": 1, "maximum": 5}},
+					map[string]any{"name": "wait", "in": "query", "schema": map[string]any{"type": "integer", "default": 45, "minimum": 5, "maximum": 120}},
 				),
 			}},
-			"/api/v1/hot": map[string]any{"get": map[string]any{"summary": "热榜关键词"}},
+			"/api/v1/hot": map[string]any{"get": map[string]any{"summary": "热榜关键词", "responses": syncResponses, "parameters": []map[string]any{
+				{"name": "n", "in": "query", "schema": map[string]any{"type": "integer", "default": 10, "minimum": 1, "maximum": 50}},
+				{"name": "wait", "in": "query", "schema": map[string]any{"type": "integer", "default": 45, "minimum": 5, "maximum": 120}},
+			}}},
 		},
 	})
 }
