@@ -279,12 +279,24 @@ func (a *apiV1) handleJobResults(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "job_not_found", "")
 		return
 	}
+	if value := r.URL.Query().Get("after"); value != "" {
+		after, err := strconv.Atoi(value)
+		if err != nil || after < 0 || after > j.Limit {
+			writeJSONError(w, 400, "bad_cursor", j.ID)
+			return
+		}
+		j.waitForResult(r.Context(), after, 4*time.Second)
+		if r.Context().Err() != nil {
+			return
+		}
+	}
 	st := j.snapshotStatus()
+	items := j.snapshotItems()
 	writeJSON(w, http.StatusOK, v1SearchResponse{
 		JobID: j.ID,
 		State: st.State,
-		Count: j.count(),
-		Items: j.snapshotItems(),
+		Count: len(items),
+		Items: items,
 	})
 }
 

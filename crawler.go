@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,8 @@ type Item struct {
 	Date     string `json:"date"`
 	Btih     string `json:"btih"`
 	Magnet   string `json:"magnet"`
+	MP4Name  string `json:"mp4_name,omitempty"`
+	MP4Bytes int64  `json:"mp4_bytes,omitempty"`
 	files    []string
 }
 
@@ -80,6 +83,7 @@ type Job struct {
 	ended         bool
 	filtered      int
 	items         []Item
+	changed       chan struct{}
 	daily         *dailyList
 }
 
@@ -194,6 +198,7 @@ func (j *Job) addItem(it Item) {
 	}
 	j.items = append(j.items, it)
 	j.done = len(j.items)
+	j.notifyLocked()
 }
 
 func (j *Job) count() int {
@@ -206,6 +211,7 @@ func (j *Job) finish(state string) {
 	j.mu.Lock()
 	j.state = state
 	j.ended = true
+	j.notifyLocked()
 	j.mu.Unlock()
 }
 
@@ -234,9 +240,11 @@ var userAgents = []string{
 }
 
 type crawler struct {
-	client *http.Client
-	base   string
-	uaSeq  atomic.Uint64
+	client      *http.Client
+	base        string
+	uaSeq       atomic.Uint64
+	interactive bool
+	nextRequest time.Time
 }
 
 func newCrawler() *crawler {
@@ -253,8 +261,9 @@ func newCrawler() *crawler {
 	}
 
 	return &crawler{
-		client: &http.Client{Transport: transport, Timeout: 30 * time.Second},
-		base:   base,
+		client:      &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		base:        base,
+		interactive: os.Getenv("MAGCRAW_INTERACTIVE") == "1",
 	}
 }
 
@@ -269,7 +278,14 @@ func (c *crawler) get(j *Job, emit emitter, path, reason string) (string, error)
 	if j.stopped() {
 		return "", errStopped
 	}
-	c.wait(j, emit, reason)
+	if c.manual(j) {
+		// The server runs a single job at a time. Space starts across jobs as well.
+		if err := c.pace(j, reason); err != nil {
+			return "", err
+		}
+	} else {
+		c.wait(j, emit, reason)
+	}
 	if j.stopped() {
 		return "", errStopped
 	}
@@ -281,11 +297,20 @@ func (c *crawler) get(j *Job, emit emitter, path, reason string) (string, error)
 	req.Header.Set("User-Agent", userAgents[int(c.uaSeq.Add(1))%len(userAgents)])
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 
+	if c.manual(j) {
+		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if c.manual(j) && (resp.StatusCode == 429 || resp.StatusCode == 403) {
+		c.backoff(resp.Header.Get("Retry-After"))
+		return "", errBusy
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
@@ -301,13 +326,16 @@ func (c *crawler) fetchHTML(j *Job, emit emitter, path string) (string, error) {
 	if err == nil || errors.Is(err, errStopped) {
 		return body, err
 	}
+	if errors.Is(err, errBusy) {
+		return "", err
+	}
 	first := err
 
 	body, err = c.get(j, emit, path, "retry")
 	if err == nil || errors.Is(err, errStopped) {
 		return body, err
 	}
-	return "", fmt.Errorf("%v; retry: %v", first, err)
+	return "", fmt.Errorf("%v; retry: %w", first, err)
 }
 
 func (c *crawler) run(j *Job, emit emitter) {
@@ -325,7 +353,9 @@ func (c *crawler) run(j *Job, emit emitter) {
 		j.finish(state)
 		emit("status", j.snapshotStatus())
 		emit("done", donePayload{JobID: j.ID, Count: j.count(), Total: j.Limit, State: state})
-		persistJob(j)
+		if !c.manual(j) {
+			persistJob(j)
+		}
 	}()
 
 	emit("status", j.snapshotStatus())
@@ -355,6 +385,7 @@ func (c *crawler) run(j *Job, emit emitter) {
 		failStreak = 0
 	}
 
+	seenManual := make(map[string]bool)
 	for _, kw := range keywords {
 		if j.stopped() {
 			state = "stopped"
@@ -381,6 +412,9 @@ func (c *crawler) run(j *Job, emit emitter) {
 		}
 
 		entries := parseListPage(body)
+		if c.manual(j) {
+			preferMP4(entries)
+		}
 		if len(entries) == 0 {
 			if fail(j, emit, &failStreak, errors.New("no entries parsed from list page")) {
 				state = "error"
@@ -421,7 +455,7 @@ func (c *crawler) run(j *Job, emit emitter) {
 				return
 			}
 			if err != nil {
-				if fail(j, emit, &failStreak, err) {
+				if fail(j, emit, &failStreak, err) || errors.Is(err, errBusy) {
 					state = "error"
 					return
 				}
@@ -455,6 +489,23 @@ func (c *crawler) run(j *Job, emit emitter) {
 				Btih:     detail.Btih,
 				Magnet:   detail.Magnet,
 				files:    detail.Files,
+			}
+			if c.manual(j) {
+				// Some detail pages escape query separators twice. Repair only
+				// literal HTML separators, never decode user-supplied magnet parameters.
+				item.Magnet = strings.ReplaceAll(item.Magnet, "&amp;", "&")
+				hash := infoHash(item.Magnet)
+				if hash == "" || len(item.Magnet) > 8192 || seenManual[hash] {
+					j.addFiltered()
+					continue
+				}
+				name, n, small := mp4Info(detailBody)
+				if small {
+					j.addFiltered()
+					continue
+				}
+				seenManual[hash] = true
+				item.MP4Name, item.MP4Bytes = name, n
 			}
 			j.addItem(item)
 			if j.daily == nil {
