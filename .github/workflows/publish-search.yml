@@ -21,12 +21,12 @@ jobs:
           set -euo pipefail
           image=ghcr.io/nathanxiangang-web/cilihub-search
           version=0.5.0
-          docker build --platform linux/amd64 \
+          docker build --provenance=false --sbom=false --platform linux/amd64 \
             --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
             --label org.opencontainers.image.version="$version" \
             -t "$image:$version" -t "$image:latest" .
           docker run --rm --network none --entrypoint sh "$image:$version" -c 'test "$(id -u)" = 10001 && test -x /usr/local/bin/magcraw'
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image:$version"
-          docker push "$image:latest"
+          docker push --platform linux/amd64 "$image:$version"
+          docker push --platform linux/amd64 "$image:latest"
