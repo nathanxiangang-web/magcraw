@@ -1,0 +1,32 @@
+name: Publish image
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/cilihub-search]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, test and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/nathanxiangang-web/magcraw
+          version=cilihub-0.5.0
+          docker build --platform linux/amd64 \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$version" \
+            -t "$image:$version" -t "$image:interactive" .
+          docker run --rm --network none --entrypoint sh "$image:$version" -c 'test "$(id -u)" = 10001 && test -x /usr/local/bin/magcraw'
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$version"
+          docker push "$image:interactive"
